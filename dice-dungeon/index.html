@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#14121f">
+<title>Dice Dungeon</title>
+<style>
+:root{--bg:#14121f;--card:#221f33;--ink:#f3f0ff;--mute:#9a94b8;--red:#ff5d6c;--grn:#4fd18b;--blu:#5aa9ff;--gold:#ffc857}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;min-height:100vh;display:flex;justify-content:center}
+#app{width:100%;max-width:480px;padding:14px 14px 24px;display:flex;flex-direction:column;gap:12px}
+.top{display:flex;justify-content:space-between;color:var(--mute);font-size:14px}
+.card{background:var(--card);border-radius:16px;padding:14px}
+.enemy{text-align:center}
+.enemy .ico{font-size:64px;line-height:1}
+.enemy .nm{font-weight:700;margin:4px 0 8px}
+.bar{height:14px;background:#0003;border-radius:8px;overflow:hidden;position:relative}
+.bar>i{display:block;height:100%;transition:width .3s}
+.hp i{background:var(--red)}.php i{background:var(--grn)}
+.barlbl{font-size:12px;color:var(--mute);margin-top:3px}
+.intent{margin-top:8px;display:inline-block;background:#0004;border-radius:20px;padding:6px 14px;font-weight:700}
+.log{min-height:20px;text-align:center;color:var(--gold);font-size:14px}
+.pool{display:flex;gap:10px;justify-content:center;min-height:62px;flex-wrap:wrap}
+.die{width:58px;height:58px;border-radius:12px;background:#fff;color:#14121f;font-size:30px;font-weight:800;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 0 #0006;cursor:pointer;transition:transform .1s}
+.die.sel{outline:4px solid var(--gold);transform:translateY(-4px)}
+.die.sm{width:40px;height:40px;font-size:21px;border-radius:9px}
+.die.roll{animation:roll .35s}
+@keyframes roll{0%{transform:rotate(-200deg) scale(.4)}100%{transform:none}}
+.lanes{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.lane{border-radius:14px;padding:10px 6px;text-align:center;min-height:116px;border:2px dashed #fff3;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:6px}
+.lane.hot{border-style:solid;border-color:var(--gold)}
+.lane h3{margin:0;font-size:14px}
+.lane .tot{font-size:22px;font-weight:800}
+.lane .ds{display:flex;gap:4px;flex-wrap:wrap;justify-content:center}
+.la{background:#ff5d6c22}.lb{background:#5aa9ff22}.lh{background:#4fd18b22}
+.btns{display:flex;gap:8px}
+button{font:inherit;border:0;border-radius:14px;padding:14px;font-weight:700;color:#14121f;background:var(--gold);cursor:pointer;flex:1}
+button.ghost{background:var(--card);color:var(--ink)}
+button:disabled{opacity:.4}
+.opt{display:flex;gap:12px;align-items:center;text-align:left;width:100%;background:var(--card);color:var(--ink);margin-bottom:8px;padding:14px}
+.opt b{display:block}.opt span{color:var(--mute);font-weight:400;font-size:13px}
+.opt em{font-style:normal;font-size:30px}
+.center{text-align:center}
+h1,h2{margin:6px 0}
+.hint{color:var(--mute);font-size:13px;text-align:center}
+.shake{animation:sh .3s}
+@keyframes sh{25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+const $=s=>document.querySelector(s), app=$('#app');
+const rnd=(a,b)=>a+Math.floor(Math.random()*(b-a+1));
+const ENEMIES=[["🐀","Rat"],["🦇","Bat"],["🕷️","Spider"],["🐍","Snake"],["💀","Skeleton"],["🧟","Zombie"],["👹","Ogre"],["🧙","Mad Wizard"],["🐺","Werewolf"],["👻","Ghost"]];
+const BOSSES=[["🐉","Dragon"],["😈","Demon"],["🦑","Kraken"],["🤖","Iron Golem"]];
+const UPGRADES=[
+ {i:"🎲",n:"Extra Die",d:"Roll +1 die each turn (max 5)",ok:s=>s.dice<5,f:s=>s.dice++},
+ {i:"❤️",n:"Vitality",d:"+8 max HP and heal 8",ok:()=>1,f:s=>{s.max+=8;s.hp=Math.min(s.max,s.hp+8)}},
+ {i:"🔁",n:"Lucky Charm",d:"+1 reroll per turn",ok:()=>1,f:s=>s.rerolls++},
+ {i:"🗡️",n:"Whetstone",d:"+1 damage per attack die",ok:()=>1,f:s=>s.atkB++},
+ {i:"🛡️",n:"Plating",d:"+1 block per block die",ok:()=>1,f:s=>s.blkB++},
+ {i:"🧪",n:"Elixir",d:"Heal 15 HP right now",ok:()=>1,f:s=>s.hp=Math.min(s.max,s.hp+15)},
+ {i:"🌟",n:"Pair Power",d:"Matching attack dice deal x3 instead of x2",ok:s=>!s.trip,f:s=>s.trip=1},
+];
+let S,best=0;
+try{best=+localStorage.getItem('dd_best')||0}catch(e){}
+
+function newGame(){
+  S={floor:1,hp:30,max:30,dice:3,rerolls:1,atkB:0,blkB:0,trip:0,log:''};
+  startFight();
+}
+function startFight(){
+  const f=S.floor,boss=f%5===0;
+  const [ico,name]=boss?BOSSES[(f/5-1)%BOSSES.length]:ENEMIES[(f*3+Math.floor(f/10))%ENEMIES.length];
+  const hp=Math.round((8+f*4)*(boss?2:1));
+  S.e={ico,name:(boss?"BOSS ":"")+name,hp,max:hp,block:0,pow:2+Math.floor(f*1.2)+(boss?3:0)};
+  S.phase='fight';S.log=boss?'A boss appears!':'A wild '+name+' appears!';
+  newTurn();
+}
+function intent(){
+  const e=S.e,r=Math.random();
+  if(r<.55)return{t:'atk',n:e.pow+rnd(0,2)};
+  if(r<.75)return{t:'blk',n:e.pow+2};
+  if(r<.88&&e.hp<e.max)return{t:'heal',n:Math.ceil(e.pow*1.5)};
+  if(r<.88)return{t:'atk',n:e.pow+rnd(0,2)};
+  return{t:'atk',n:Math.round(e.pow*1.8)+1,heavy:1};
+}
+function roll(){return {v:rnd(1,6),lane:null,fresh:1}}
+function newTurn(){
+  S.rr=S.rerolls;S.sel=null;S.in=intent();
+  S.d=Array.from({length:S.dice},roll);
+  render();
+}
+function laneVals(l){return S.d.filter(x=>x.lane===l).map(x=>x.v)}
+function totals(){
+  const a=laneVals('a'),b=laneVals('b'),h=laneVals('h');
+  let atk=a.reduce((x,y)=>x+y+S.atkB,0);
+  let combo=0;
+  if(a.length>=2&&a.every(v=>v===a[0])){atk*=S.trip?3:2;combo=1}
+  return{atk,combo,blk:b.reduce((x,y)=>x+y+S.blkB,0),heal:Math.ceil(h.reduce((x,y)=>x+y,0)*.6)};
+}
+function pickDie(i){
+  const d=S.d[i];
+  if(d.lane){d.lane=null}
+  else S.sel=S.sel===i?null:i;
+  render();
+}
+function pickLane(l){
+  if(S.sel==null)return;
+  S.d[S.sel].lane=l;S.sel=null;
+  // auto-select next unassigned die for speed
+  const nx=S.d.findIndex(x=>!x.lane);if(nx>=0)S.sel=nx;
+  render();
+}
+function reroll(){
+  if(S.rr<=0)return;S.rr--;
+  S.d.forEach(x=>{if(!x.lane){x.v=rnd(1,6);x.fresh=1}});
+  render();
+}
+function endTurn(){
+  const t=totals(),e=S.e;let msg=[];
+  S.hp=Math.min(S.max,S.hp+t.heal);if(t.heal)msg.push('+'+t.heal+' HP');
+  const dealt=Math.max(0,t.atk-e.block);
+  if(t.atk){e.hp-=dealt;msg.push('You hit for '+dealt+(t.combo?' (COMBO!)':'')+(e.block?' ('+Math.min(e.block,t.atk)+' blocked)':''))}
+  e.block=0;
+  if(e.hp<=0){e.hp=0;return win()}
+  const i=S.in;let shake=0;
+  if(i.t==='atk'){
+    const dmg=Math.max(0,i.n-t.blk);S.hp-=dmg;shake=dmg>0;
+    msg.push(e.name+' hits you for '+dmg+(t.blk?' ('+Math.min(t.blk,i.n)+' blocked)':''));
+  }else if(i.t==='blk'){e.block+=i.n;msg.push(e.name+' raises a shield (+'+i.n+')')}
+  else{e.hp=Math.min(e.max,e.hp+i.n);msg.push(e.name+' heals '+i.n)}
+  S.log=msg.join(' · ');
+  if(S.hp<=0){S.hp=0;return lose()}
+  newTurn();
+  if(shake)app.querySelector('.php').parentElement.classList.add('shake');
+}
+function win(){
+  S.phase='win';S.cleared=S.floor;
+  if(S.floor>best){best=S.floor;try{localStorage.setItem('dd_best',best)}catch(e){}}
+  S.opts=UPGRADES.filter(u=>u.ok(S)).sort(()=>Math.random()-.5).slice(0,3);
+  render();
+}
+function choose(i){
+  S.opts[i].f(S);S.floor++;S.hp=Math.min(S.max,S.hp+6);startFight();
+}
+function lose(){S.phase='lose';render()}
+
+function bar(cls,v,m,label){return `<div class="bar ${cls}"><i style="width:${Math.max(0,v/m*100)}%"></i></div><div class="barlbl">${label}</div>`}
+function render(){
+  if(S.phase==='title')return title();
+  if(S.phase==='lose'){
+    app.innerHTML=`<div class="card center"><h1>💀 You fell on floor ${S.floor}</h1>
+      <p>Floors cleared: <b>${S.floor-1}</b><br>Best: <b>${best}</b></p>
+      <button onclick="newGame()">Play again</button></div>`;return;
+  }
+  if(S.phase==='win'){
+    app.innerHTML=`<div class="center"><h2>Floor ${S.floor} cleared! 🎉</h2><p class="hint">Pick a reward (you also heal 6)</p></div>`+
+      S.opts.map((u,i)=>`<button class="opt" onclick="choose(${i})"><em>${u.i}</em><div><b>${u.n}</b><span>${u.d}</span></div></button>`).join('')+
+      `<div class="hint">HP ${S.hp}/${S.max} · Dice ${S.dice} · Rerolls ${S.rerolls}</div>`;return;
+  }
+  const e=S.e,t=totals(),i=S.in;
+  const it=i.t==='atk'?`${i.heavy?'💥':'⚔️'} ${i.n} damage`:i.t==='blk'?`🛡️ +${i.n} shield`:`💚 heals ${i.n}`;
+  const pool=S.d.map((x,k)=>x.lane?'':`<div class="die ${S.sel===k?'sel':''} ${x.fresh?'roll':''}" onclick="pickDie(${k})">${x.v}</div>`).join('');
+  const lane=(l,cls,name,ic,val)=>`<div class="lane ${cls} ${S.sel!=null?'hot':''}" onclick="pickLane('${l}')">
+      <h3>${ic} ${name}</h3><div class="tot">${val}</div>
+      <div class="ds">${S.d.map((x,k)=>x.lane===l?`<div class="die sm" onclick="event.stopPropagation();pickDie(${k})">${x.v}</div>`:'').join('')}</div></div>`;
+  app.innerHTML=`
+   <div class="top"><span>Floor ${S.floor}${S.floor%5===0?' · BOSS':''}</span><span>Best ${best}</span></div>
+   <div class="card enemy"><div class="ico">${e.ico}</div><div class="nm">${e.name}${e.block?' 🛡️'+e.block:''}</div>
+     ${bar('hp',e.hp,e.max,`${e.hp}/${e.max} HP`)}
+     <div class="intent">Next: ${it}</div></div>
+   <div class="log">${S.log}</div>
+   <div class="card"><div class="pool">${pool||'<span class="hint">All dice placed — end your turn</span>'}</div></div>
+   <div class="lanes">
+     ${lane('a','la','Attack','⚔️',t.atk)}${lane('b','lb','Block','🛡️',t.blk)}${lane('h','lh','Heal','🧪','+'+t.heal)}
+   </div>
+   <div class="hint">Tap a die, then tap a slot. Matching attack dice = ${S.trip?'x3':'x2'} damage!</div>
+   <div class="card">${bar('php',S.hp,S.max,`You: ${S.hp}/${S.max} HP`)}</div>
+   <div class="btns"><button class="ghost" onclick="reroll()" ${S.rr>0&&S.d.some(x=>!x.lane)?'':'disabled'}>🔁 Reroll (${S.rr})</button>
+     <button onclick="endTurn()">End turn ▶</button></div>`;
+  S.d.forEach(x=>x.fresh=0);
+}
+function title(){
+  app.innerHTML=`<div class="card center"><h1>🎲 Dice Dungeon</h1>
+   <p>Roll dice. Assign each to <b>⚔️ attack</b>, <b>🛡️ block</b> or <b>🧪 heal</b>.<br>Beat the monster before it beats you.<br>Boss every 5 floors. How deep can you go?</p>
+   <p class="hint">Best: ${best} floors</p>
+   <button onclick="newGame()">Start</button></div>`;
+}
+S={phase:'title'};title();
+</script>
+</body>
+</html>
