@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Sandstride</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; background: #1a0f12; font-family: system-ui, sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  #sound { position: fixed; right: 10px; bottom: 10px; background: #0007; color: #ffe2b0; border: 1px solid #ffe2b055;
+           border-radius: 6px; padding: 6px 10px; font: 13px system-ui, sans-serif; cursor: pointer; }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Sandstride, a three-lane desert runner"></canvas>
+<button id="sound">Sound: on</button>
+<script>
+'use strict';
+const cv = document.getElementById('game');
+const g = cv.getContext('2d');
+let W = 0, H = 0, F = 0, HOR = 0;
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  F = Math.min(W * 1.15, H * 0.85);
+  HOR = H * 0.36;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// World units: lanes are LANE apart, z is distance ahead of the camera.
+const LANE = 1.5, CAM_H = 3.2, PZ = 5, FAR = 70;
+const JUMP_TIME = 0.72, JUMP_H = 1.7, SLIDE_TIME = 0.7;
+let camX = 0;
+
+const px = (x, z) => W / 2 + (x - camX) * F / z;
+const py = (y, z) => HOR + (CAM_H - y) * F / z;
+const rand = (a, b) => a + Math.random() * (b - a);
+const pick = a => a[Math.floor(Math.random() * a.length)];
+
+let best = 0;
+try { best = Number(localStorage.getItem('sandstride-best')) || 0; } catch (e) {}
+
+let state = 'title'; // title | play | paused | dead
+let p, items, decor, parts, speed, dist, shards, nextRow, nextPower, time = 0, deadTimer = 0, chase, msg, msgT, cause;
+
+function reset() {
+  p = { lane: 0, x: 0, y: 0, jump: -1, slide: 0, shield: false, magnet: 0, glide: 0, safe: 0 };
+  items = []; decor = []; parts = [];
+  speed = 13; dist = 0; shards = 0; nextRow = 30; nextPower = 220; chase = 0; msg = ''; msgT = 0; camX = 0;
+  for (let z = 6; z < FAR; z += 3.5) addDecor(z);
+}
+
+function addDecor(z) {
+  const side = Math.random() < 0.5 ? -1 : 1;
+  decor.push({ z, x: side * rand(4.2, 11), type: pick(['rock', 'rock', 'bones', 'mast', 'tuft', 'tuft']), s: rand(0.6, 1.5) });
+}
+
+// ---------- level generation ----------
+// Every row keeps at least one lane that needs no action or a single jump/slide,
+// and rows are spaced by time, so the pattern is always survivable.
+function spawnRow(z) {
+  const lanes = [-1, 0, 1];
+  const open = pick(lanes);
+  const hard = Math.min(dist / 1500, 1);
+  for (const l of lanes) {
+    let type = null;
+    if (l === open) {
+      if (Math.random() < 0.35) type = pick(['low', 'high']);
+    } else if (Math.random() < 0.55 + hard * 0.35) {
+      type = pick(['wall', 'wall', 'low', 'high']);
+    }
+    if (type) items.push({ kind: 'obs', type, lane: l, z });
+  }
+  // crystals trail through the open lane, between this row and the next
+  if (Math.random() < 0.75) {
+    const gap = rowGap();
+    for (let i = 1; i <= 5; i++) {
+      const sz = z + gap * (0.2 + i * 0.11);
+      items.push({ kind: 'shard', lane: open, x: open * LANE, y: 0.7, z: sz });
+    }
+  }
+}
+const rowGap = () => speed * rand(0.95, 1.25);
+
+// ---------- audio (all synthesised, original tune) ----------
+let ac = null, master, soundOn = true, beat = 0, beatAt = 0;
+function initAudio() {
+  if (ac) { ac.resume(); return; }
+  const C = window.AudioContext || window.webkitAudioContext;
+  if (!C) return;
+  ac = new C();
+  master = ac.createGain();
+  master.gain.value = soundOn ? 0.5 : 0;
+  master.connect(ac.destination);
+  beatAt = ac.currentTime;
+}
+function tone(freq, dur, type, vol, when, slideTo) {
+  if (!ac) return;
+  const t = when || ac.currentTime;
+  const o = ac.createOscillator(), a = ac.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  a.gain.setValueAtTime(0.0001, t);
+  a.gain.exponentialRampToValueAtTime(vol, t + 0.02);
+  a.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(a); a.connect(master);
+  o.start(t); o.stop(t + dur + 0.05);
+}
+const BASS = [55, 55, 0, 55, 65.4, 0, 55, 73.4];
+const LEAD = [220, 0, 261.6, 293.7, 0, 329.6, 293.7, 0, 261.6, 0, 220, 0, 196, 233.1, 220, 0];
+function music() {
+  if (!ac || state !== 'play') { if (ac) beatAt = ac.currentTime; return; }
+  while (beatAt < ac.currentTime + 0.1) {
+    const b = BASS[beat % BASS.length], l = LEAD[beat % LEAD.length];
+    if (b) tone(b, 0.22, 'sawtooth', 0.12, beatAt);
+    if (beat % 2 === 0) tone(110, 0.12, 'sine', 0.35, beatAt, 40); // drum
+    if (l && Math.floor(beat / 32) % 2 === 1) tone(l * 2, 0.2, 'triangle', 0.09, beatAt);
+    beat++;
+    beatAt += 0.19;
+  }
+}
+const soundBtn = document.getElementById('sound');
+function toggleSound() {
+  soundOn = !soundOn;
+  soundBtn.textContent = 'Sound: ' + (soundOn ? 'on' : 'off');
+  if (master) master.gain.value = soundOn ? 0.5 : 0;
+}
+soundBtn.addEventListener('click', () => { toggleSound(); soundBtn.blur(); });
+
+// ---------- input ----------
+function act(a) {
+  initAudio();
+  if (state === 'title' || (state === 'dead' && deadTimer > 0.6)) {
+    if (a === 'go' || a === 'up') { reset(); state = 'play'; }
+    return;
+  }
+  if (a === 'pause') { if (state === 'play') state = 'paused'; else if (state === 'paused') state = 'play'; return; }
+  if (state === 'paused') { if (a === 'go') state = 'play'; return; }
+  if (state !== 'play') return;
+  if (a === 'left' || a === 'right') {
+    const n = Math.max(-1, Math.min(1, p.lane + (a === 'left' ? -1 : 1)));
+    if (n !== p.lane) { p.from = p.lane; p.lane = n; tone(300, 0.08, 'triangle', 0.08, 0, 420); }
+  } else if (a === 'up' && p.jump < 0 && p.glide <= 0) {
+    p.jump = 0; p.slide = 0; tone(220, 0.18, 'square', 0.08, 0, 520);
+  } else if (a === 'down' && p.glide <= 0) {
+    p.jump = -1; p.y = 0; p.slide = SLIDE_TIME; tone(180, 0.2, 'sawtooth', 0.06, 0, 70);
+  }
+}
+const KEYS = { ArrowLeft: 'left', a: 'left', ArrowRight: 'right', d: 'right', ArrowUp: 'up', w: 'up', ' ': 'up',
+               ArrowDown: 'down', s: 'down', Enter: 'go', p: 'pause', Escape: 'pause' };
+window.addEventListener('keydown', e => {
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (k === 'm') { toggleSound(); return; }
+  const a = KEYS[k];
+  if (!a) return;
+  e.preventDefault();
+  if (!e.repeat) act(a);
+});
+let touch = null;
+cv.addEventListener('pointerdown', e => { touch = { x: e.clientX, y: e.clientY, used: false }; });
+cv.addEventListener('pointermove', e => {
+  if (!touch || touch.used) return;
+  const dx = e.clientX - touch.x, dy = e.clientY - touch.y;
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < 26) return;
+  touch.used = true;
+  act(Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'up' : 'down'));
+});
+window.addEventListener('pointerup', () => { if (touch && !touch.used) act('go'); touch = null; });
+window.addEventListener('pointercancel', () => { touch = null; });
+document.addEventListener('visibilitychange', () => { if (document.hidden && state === 'play') state = 'paused'; });
+
+// ---------- update ----------
+function say(t) { msg = t; msgT = 1.6; }
+function burst(x, y, z, color, n) {
+  for (let i = 0; i < n; i++) parts.push({ x, y, z, vx: rand(-2, 2), vy: rand(0, 4), life: rand(0.3, 0.7), color });
+}
+function die(why) {
+  state = 'dead'; deadTimer = 0; cause = why; chase = 5;
+  const s = score();
+  if (s > best) { best = s; try { localStorage.setItem('sandstride-best', best); } catch (e) {} }
+  tone(90, 0.9, 'sawtooth', 0.4, 0, 28);
+}
+const score = () => Math.floor(dist) + shards * 10;
+
+function hit(o) {
+  if (p.shield) {
+    p.shield = false; p.safe = 1; o.broken = true;
+    burst(o.lane * LANE, 1, o.z, '#7ff6ff', 24); say('Shield shattered');
+    tone(600, 0.3, 'square', 0.15, 0, 100);
+    return;
+  }
+  // Clipping a wreck while changing lanes is a stumble; the second one is fatal.
+  const sideSwipe = o.type === 'wall' && Math.abs(p.x - p.lane * LANE) > 0.45 && p.from !== o.lane;
+  if (sideSwipe && chase <= 0) {
+    p.lane = p.from; p.safe = 0.5; chase = 5; say('Stumble! The ray smells you');
+    tone(140, 0.35, 'sawtooth', 0.25, 0, 60);
+    return;
+  }
+  die(sideSwipe ? 'The sand ray caught you.' : { wall: 'You ran into a wreck.', low: 'You tripped on a ridge.', high: 'You hit a fallen girder.' }[o.type]);
+}
+
+function update(dt) {
+  time += dt;
+  if (state === 'dead') deadTimer += dt;
+  updateParts(dt);
+  if (state !== 'play') return;
+
+  speed = Math.min(30, speed + dt * 0.22);
+  const move = speed * dt;
+  dist += move;
+  msgT -= dt; chase -= dt; p.safe -= dt; p.magnet -= dt;
+
+  const target = p.lane * LANE;
+  p.x += Math.sign(target - p.x) * Math.min(Math.abs(target - p.x), 13 * dt);
+  camX += (p.x * 0.55 - camX) * Math.min(1, dt * 8);
+
+  if (p.glide > 0) {
+    p.glide -= dt;
+    p.y += (3 - p.y) * Math.min(1, dt * 6);
+    if (p.glide <= 0) { p.jump = -1; p.safe = 1.2; }
+  } else if (p.jump >= 0) {
+    p.jump += dt / JUMP_TIME;
+    if (p.jump >= 1) { p.jump = -1; p.y = 0; burst(p.x, 0, PZ, '#e8b366', 6); }
+    else p.y = 4 * JUMP_H * p.jump * (1 - p.jump);
+  } else {
+    p.y = Math.max(0, p.y - 9 * dt); // settle after gliding
+    if (p.slide > 0 && Math.random() < 0.6) burst(p.x, 0.1, PZ, '#e8b366', 1);
+  }
+  p.slide -= dt;
+
+  for (const o of items) {
+    const before = o.z;
+    o.z -= move;
+    if (o.kind === 'obs') {
+      if (o.broken || p.safe > 0 || p.glide > 0) continue;
+      if (before >= PZ - 0.45 && o.z <= PZ + 0.45 && Math.abs(p.x - o.lane * LANE) < 0.95) {
+        const clear = o.type === 'low' ? p.y > 0.7 : o.type === 'high' ? p.slide > 0 : false;
+        if (!clear) { hit(o); if (state !== 'play') return; }
+      }
+    } else {
+      if (p.magnet > 0 && o.kind === 'shard' && o.z < PZ + 9) {
+        const k = Math.min(1, dt * 10);
+        o.x += (p.x - o.x) * k; o.y += (p.y + 0.8 - o.y) * k;
+      }
+      const near = before >= PZ - 0.6 && o.z <= PZ + 0.6;
+      if (near && Math.abs(p.x - o.x) < 0.9 && Math.abs(p.y + 0.8 - o.y) < 1.4) {
+        o.broken = true;
+        if (o.kind === 'shard') {
+          shards++; burst(o.x, o.y, PZ, '#d59bff', 6);
+          tone(880 + (shards % 6) * 90, 0.09, 'sine', 0.12);
+        } else {
+          if (o.kind === 'shield') { p.shield = true; say('Shield: survives one crash'); }
+          if (o.kind === 'magnet') { p.magnet = 9; say('Lodestone: pulls crystals'); }
+          if (o.kind === 'glide') { p.glide = 6; p.jump = -1; p.slide = 0; say('Glider: ride the wind'); addSkyTrail(); }
+          tone(440, 0.4, 'triangle', 0.25, 0, 1320);
+        }
+      }
+    }
+  }
+  items = items.filter(o => !o.broken && o.z > 1.5);
+
+  nextRow -= move;
+  if (nextRow <= 0) { spawnRow(FAR + nextRow); nextRow = rowGap(); }
+  nextPower -= move;
+  if (nextPower <= 0 && nextRow > 5 && nextRow < speed * 0.8) {
+    const lane = pick([-1, 0, 1]);
+    items.push({ kind: pick(['shield', 'magnet', 'glide']), lane, x: lane * LANE, y: 0.9, z: FAR - 2 });
+    nextPower = rand(280, 450);
+  }
+
+  for (const d of decor) d.z -= move;
+  const gone = decor.filter(d => d.z <= 1.5).length;
+  decor = decor.filter(d => d.z > 1.5);
+  for (let i = 0; i < gone; i++) addDecor(FAR - rand(0, 3));
+}
+
+function addSkyTrail() {
+  for (let i = 0; i < 24; i++) {
+    const lane = [-1, 0, 1, 0][Math.floor(i / 6) % 4];
+    items.push({ kind: 'shard', lane, x: lane * LANE, y: 3.8, z: PZ + 12 + i * 3 });
+  }
+}
+
+function updateParts(dt) {
+  if (state === 'paused') return;
+  for (const q of parts) { q.x += q.vx * dt; q.y += q.vy * dt; q.vy -= 9 * dt; q.life -= dt; }
+  parts = parts.filter(q => q.life > 0);
+}
+
+// ---------- drawing ----------
+function poly(color, pts) {
+  g.fillStyle = color;
+  g.beginPath();
+  g.moveTo(pts[0], pts[1]);
+  for (let i = 2; i < pts.length; i += 2) g.lineTo(pts[i], pts[i + 1]);
+  g.closePath();
+  g.fill();
+}
+function oval(color, x, y, rx, ry, rot) {
+  g.fillStyle = color;
+  g.beginPath();
+  g.ellipse(x, y, Math.max(0, rx), Math.max(0, ry), rot || 0, 0, Math.PI * 2);
+  g.fill();
+}
+
+function drawSky() {
+  const sky = g.createLinearGradient(0, 0, 0, HOR);
+  sky.addColorStop(0, '#2b1638');
+  sky.addColorStop(0.6, '#a6425a');
+  sky.addColorStop(1, '#f7b267');
+  g.fillStyle = sky; g.fillRect(0, 0, W, HOR + 2);
+
+  // ringed gas giant and a low sun
+  const r = Math.min(W, H) * 0.09;
+  const gx = W * 0.2, gy = HOR * 0.38;
+  oval('#d9a0c855', gx, gy, r, r);
+  g.strokeStyle = '#ffd9e688'; g.lineWidth = r * 0.12;
+  g.beginPath(); g.ellipse(gx, gy, r * 1.8, r * 0.38, -0.3, 0, Math.PI * 2); g.stroke();
+  oval('#ffe9b5', W * 0.74, HOR * 0.78, r * 0.55, r * 0.55);
+
+  dunes('#b5583f', HOR, H * 0.075, 0.011, camX * 6 + dist * 0.05);
+  dunes('#c97240', HOR + 3, H * 0.038, 0.019, camX * 14 + dist * 0.14);
+}
+function dunes(color, base, amp, freq, off) {
+  g.fillStyle = color;
+  g.beginPath(); g.moveTo(0, base + 4);
+  for (let x = 0; x <= W + 12; x += 12) {
+    const u = (x + off) * freq;
+    g.lineTo(x, base - amp * (0.55 + 0.3 * Math.sin(u) + 0.15 * Math.sin(u * 2.7 + 1)));
+  }
+  g.lineTo(W, base + 4); g.closePath(); g.fill();
+}
+
+function drawGround() {
+  const grd = g.createLinearGradient(0, HOR, 0, H);
+  grd.addColorStop(0, '#d4874a');
+  grd.addColorStop(1, '#e9b266');
+  g.fillStyle = grd; g.fillRect(0, HOR, W, H - HOR);
+
+  const near = 2, edge = LANE * 1.65;
+  poly('#b56a3d', [px(-edge, near), py(0, near), px(-edge, FAR), py(0, FAR), px(edge, FAR), py(0, FAR), px(edge, near), py(0, near)]);
+  // wind ripples scroll toward the player
+  g.strokeStyle = '#f3c07a55';
+  for (let i = 0; i < 26; i++) {
+    const z = 2 + ((i * 2.8 - dist) % 72.8 + 72.8) % 72.8;
+    g.lineWidth = Math.max(1, 0.09 * F / z);
+    g.beginPath();
+    for (let j = 0; j <= 8; j++) {
+      const x = -edge + j * edge / 4;
+      const zz = z + Math.sin(j * 1.8 + i) * 0.3;
+      j ? g.lineTo(px(x, zz), py(0, zz)) : g.moveTo(px(x, zz), py(0, zz));
+    }
+    g.stroke();
+  }
+  g.strokeStyle = '#ffdc9a66'; g.lineWidth = 2;
+  for (const x of [-LANE * 1.5, -LANE / 2, LANE / 2, LANE * 1.5]) {
+    g.beginPath(); g.moveTo(px(x, near), py(0, near)); g.lineTo(px(x, FAR), py(0, FAR)); g.stroke();
+  }
+}
+
+function drawDecor(d) {
+  const s = F / d.z * d.s, x = px(d.x, d.z), y = py(0, d.z);
+  oval('#00000022', x, y, s * 0.9, s * 0.15);
+  if (d.type === 'rock') {
+    poly('#7a3d32', [x - s * 0.8, y, x - s * 0.5, y - s * 1.3, x - s * 0.1, y - s * 1.7, x + s * 0.4, y - s * 1.1, x + s * 0.8, y]);
+    poly('#96503a', [x - s * 0.5, y - s * 1.3, x - s * 0.1, y - s * 1.7, x, y, x - s * 0.8, y]);
+  } else if (d.type === 'bones') {
+    g.strokeStyle = '#f4e3c4'; g.lineWidth = Math.max(1, s * 0.12); g.lineCap = 'round';
+    for (let i = 0; i < 3; i++) {
+      const h = s * (1.3 - i * 0.3);
+      g.beginPath(); g.moveTo(x + i * s * 0.35, y);
+      g.quadraticCurveTo(x + i * s * 0.35 - s * 0.5, y - h, x + i * s * 0.35 + s * 0.1, y - h); g.stroke();
+    }
+  } else if (d.type === 'mast') { // wind-trap mast with a tattered flag
+    g.fillStyle = '#4d3033'; g.fillRect(x - s * 0.06, y - s * 2.8, s * 0.12, s * 2.8);
+    const w = Math.sin(time * 4 + d.x) * s * 0.15;
+    poly('#2f8f8a', [x, y - s * 2.8, x + s, y - s * 2.55 + w, x + s * 0.7, y - s * 2.3, x, y - s * 2.25]);
+  } else {
+    g.strokeStyle = '#8a6a3a'; g.lineWidth = Math.max(1, s * 0.05);
+    for (let i = -3; i <= 3; i++) {
+      g.beginPath(); g.moveTo(x, y); g.lineTo(x + i * s * 0.14, y - s * (0.6 - Math.abs(i) * 0.08)); g.stroke();
+    }
+  }
+}
+
+function drawItem(o) {
+  const s = F / o.z;
+  if (o.kind === 'obs') {
+    const x = px(o.lane * LANE, o.z), y = py(0, o.z);
+    oval('#00000033', x, y, s * 0.75, s * 0.12);
+    if (o.type === 'low') { // spiny rock ridge: jump
+      poly('#5e2f2c', [x - s * 0.68, y, x - s * 0.55, y - s * 0.5, x - s * 0.3, y - s * 0.3, x - s * 0.1, y - s * 0.7,
+                       x + s * 0.15, y - s * 0.35, x + s * 0.42, y - s * 0.62, x + s * 0.68, y]);
+      poly('#ff9d4d', [x - s * 0.1, y - s * 0.7, x + s * 0.02, y - s * 0.5, x - s * 0.19, y - s * 0.52]);
+    } else if (o.type === 'high') { // girder on two posts: slide under
+      g.fillStyle = '#4a3538';
+      g.fillRect(x - s * 0.7, y - s * 2, s * 0.12, s * 2);
+      g.fillRect(x + s * 0.58, y - s * 2, s * 0.12, s * 2);
+      g.fillStyle = '#8d4b35'; g.fillRect(x - s * 0.72, y - s * 2, s * 1.44, s * 0.95);
+      for (let i = 0; i < 4; i++) {
+        const bx = x - s * 0.62 + i * s * 0.34;
+        poly('#ffc93c', [bx, y - s * 1.3, bx + s * 0.15, y - s * 1.3, bx + s * 0.25, y - s * 1.08, bx + s * 0.1, y - s * 1.08]);
+      }
+    } else { // wrecked harvester crawler: change lanes
+      g.fillStyle = '#3d2a30'; g.fillRect(x - s * 0.66, y - s * 0.4, s * 1.32, s * 0.4);
+      poly('#6f5551', [x - s * 0.62, y - s * 0.4, x - s * 0.58, y - s * 2.1, x - s * 0.25, y - s * 2.55,
+                       x + s * 0.4, y - s * 2.4, x + s * 0.62, y - s * 1.9, x + s * 0.62, y - s * 0.4]);
+      g.fillStyle = '#2a1d24'; g.fillRect(x - s * 0.38, y - s * 2.05, s * 0.76, s * 0.5);
+      g.fillStyle = '#56c9c0'; g.fillRect(x - s * 0.3, y - s * 1.95, s * 0.2, s * 0.14);
+      g.fillStyle = '#9c5a3c'; g.fillRect(x - s * 0.5, y - s * 1.3, s, s * 0.12);
+      for (let i = -1; i <= 1; i++) oval('#1c1216', x + i * s * 0.42, y - s * 0.2, s * 0.19, s * 0.19);
+    }
+    return;
+  }
+  const x = px(o.x, o.z), y = py(o.y + Math.sin(time * 5 + o.z * 0.4) * 0.08, o.z);
+  if (o.kind === 'shard') {
+    const w = s * 0.18 * (0.45 + 0.55 * Math.abs(Math.cos(time * 3 + o.z * 0.3)));
+    oval('#c77dff33', x, y, s * 0.34, s * 0.34);
+    poly('#b366ff', [x, y - s * 0.32, x + w, y, x, y + s * 0.32, x - w, y]);
+    poly('#ecd2ff', [x, y - s * 0.32, x + w * 0.4, y, x, y + s * 0.1, x - w, y]);
+  } else {
+    const color = { shield: '#7ff6ff', magnet: '#ff6b6b', glide: '#ffe66d' }[o.kind];
+    oval(color + '44', x, y, s * 0.62, s * 0.62);
+    oval('#2a1d24', x, y, s * 0.42, s * 0.42);
+    g.strokeStyle = color; g.lineWidth = s * 0.1; g.lineCap = 'round';
+    g.beginPath();
+    if (o.kind === 'shield') { g.arc(x, y, s * 0.24, 0, Math.PI * 2); }
+    else if (o.kind === 'magnet') { g.arc(x, y, s * 0.2, 0, Math.PI); g.lineTo(x - s * 0.2, y - s * 0.22); g.moveTo(x + s * 0.2, y); g.lineTo(x + s * 0.2, y - s * 0.22); }
+    else { g.moveTo(x - s * 0.32, y + s * 0.1); g.lineTo(x, y - s * 0.2); g.lineTo(x + s * 0.32, y + s * 0.1); }
+    g.stroke();
+  }
+}
+
+// The courier: seen from behind, teal hood, long orange scarf.
+function drawRunner() {
+  const s = F / PZ, x = px(p.x, PZ), ground = py(0, PZ), y = py(p.y, PZ);
+  oval('#00000044', x, ground, s * 0.45 / (1 + p.y * 0.4), s * 0.1 / (1 + p.y * 0.4));
+  if (p.safe > 0 && Math.floor(time * 14) % 2) return;
+
+  const running = state === 'play' && p.jump < 0 && p.glide <= 0 && p.slide <= 0;
+  const sw = running ? Math.sin(time * speed * 0.9) : 0;
+  const lean = (p.lane * LANE - p.x) * s * 0.12;
+  const sliding = p.slide > 0;
+  const hip = y - s * (sliding ? 0.25 : 0.7), neck = y - s * (sliding ? 0.6 : 1.35);
+  g.lineCap = 'round';
+
+  if (p.glide > 0) {
+    poly('#ffe66dee', [x - s * 1.25, neck + s * 0.1, x, neck - s * 0.35, x + s * 1.25, neck + s * 0.1, x, neck + s * 0.12]);
+    poly('#e0a93c', [x - s * 0.5, neck + s * 0.04, x, neck - s * 0.35, x + s * 0.5, neck + s * 0.04]);
+  }
+  const limb = (color, w, x1, y1, x2, y2) => {
+    g.strokeStyle = color; g.lineWidth = w;
+    g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke();
+  };
+  if (sliding) {
+    limb('#3a2a34', s * 0.17, x - s * 0.14, hip, x - s * 0.34, y - s * 0.08);
+    limb('#3a2a34', s * 0.17, x + s * 0.14, hip, x + s * 0.34, y - s * 0.08);
+  } else {
+    const lift = p.jump >= 0 ? s * 0.22 : 0;
+    limb('#3a2a34', s * 0.17, x - s * 0.13, hip, x - s * 0.16, y - s * 0.08 - Math.max(0, sw) * s * 0.3 - lift);
+    limb('#3a2a34', s * 0.17, x + s * 0.13, hip, x + s * 0.16, y - s * 0.08 - Math.max(0, -sw) * s * 0.3 - lift);
+  }
+  const up = p.glide > 0;
+  limb('#1f6f73', s * 0.13, x - s * 0.22 + lean, neck + s * 0.14, x - s * 0.46, up ? neck - s * 0.05 : hip - s * 0.05 + sw * s * 0.16);
+  limb('#1f6f73', s * 0.13, x + s * 0.22 + lean, neck + s * 0.14, x + s * 0.46, up ? neck - s * 0.05 : hip - s * 0.05 - sw * s * 0.16);
+  poly('#2a9396', [x - s * 0.27 + lean, neck + s * 0.05, x + s * 0.27 + lean, neck + s * 0.05, x + s * 0.21, hip + s * 0.06, x - s * 0.21, hip + s * 0.06]);
+  g.fillStyle = '#7a4a2e'; g.fillRect(x - s * 0.16 + lean * 0.6, neck + s * 0.18, s * 0.32, s * 0.32); // satchel
+  oval('#b366ff', x + lean * 0.6, neck + s * 0.34, s * 0.05, s * 0.07);
+  oval('#1f6f73', x + lean, neck - s * 0.14, s * 0.21, s * 0.23);
+  poly('#1f6f73', [x - s * 0.18 + lean, neck - s * 0.2, x + lean, neck - s * 0.48, x + s * 0.18 + lean, neck - s * 0.2]);
+
+  const f1 = Math.sin(time * 9) * s * 0.1, f2 = Math.sin(time * 9 + 1.5) * s * 0.16;
+  g.strokeStyle = '#ff7a2f'; g.lineWidth = s * 0.13;
+  g.beginPath(); g.moveTo(x - s * 0.14 + lean, neck + s * 0.03); g.lineTo(x + s * 0.12 + lean, neck + s * 0.03);
+  g.quadraticCurveTo(x + s * 0.5 + f1, neck + s * 0.25, x + s * 0.55 - lean + f2, neck + s * 0.7); g.stroke();
+
+  if (p.shield) {
+    g.strokeStyle = '#7ff6ffbb'; g.lineWidth = 3;
+    g.beginPath(); g.ellipse(x, y - s * 0.8, s * 0.75, s * 1.05, 0, 0, Math.PI * 2); g.stroke();
+  }
+}
+
+// The sand ray: flat horned head that bursts up from the bottom of the screen.
+let rayRise = 0;
+function drawRay(dt) {
+  const want = state === 'dead' ? 1 : chase > 0 ? 0.55 : state === 'title' ? 0.45 : dist < 40 && state === 'play' ? 0.5 : 0;
+  rayRise += (want - rayRise) * Math.min(1, dt * 4);
+  if (rayRise < 0.02) return;
+  const u = Math.min(W, H) * 0.5;
+  const x = px(p.x, PZ) * 0.6 + W * 0.2 + Math.sin(time * 2) * u * 0.03;
+  const y = H + u * (0.75 - rayRise * 0.9);
+  const flap = Math.sin(time * 5) * u * 0.06;
+
+  poly('#7d4a52', [x - u * 0.5, y + u * 0.05, x - u * 1.2, y - u * 0.12 + flap, x - u * 0.75, y + u * 0.45, x - u * 0.3, y + u * 0.6]);
+  poly('#7d4a52', [x + u * 0.5, y + u * 0.05, x + u * 1.2, y - u * 0.12 + flap, x + u * 0.75, y + u * 0.45, x + u * 0.3, y + u * 0.6]);
+  oval('#8f5560', x, y + u * 0.25, u * 0.66, u * 0.46);
+  for (const d of [-1, 1]) {
+    poly('#f0d9b5', [x + d * u * 0.3, y - u * 0.1, x + d * u * 0.52, y - u * 0.48, x + d * u * 0.5, y - u * 0.02]);
+    oval('#ffcf33', x + d * u * 0.33, y + u * 0.07, u * 0.085, u * 0.06, d * 0.3);
+    oval('#2a1014', x + d * u * 0.33, y + u * 0.07, u * 0.018, u * 0.055);
+  }
+  for (let i = 0; i < 3; i++) oval('#6d3b46', x, y - u * 0.08 + i * u * 0.12, u * (0.07 + i * 0.015), u * 0.04);
+  oval('#3b1620', x, y + u * 0.42, u * 0.36, u * 0.13);
+  for (let i = -3; i <= 3; i++) {
+    const tx = x + i * u * 0.09;
+    poly('#f0d9b5', [tx - u * 0.035, y + u * 0.32, tx + u * 0.035, y + u * 0.32, tx, y + u * 0.42]);
+  }
+  for (let i = 0; i < 12; i++) { // churned sand
+    const a = i * 2.3 + time * 3;
+    oval('#e9b266cc', x + Math.sin(i * 7.1) * u * 1.05, y + u * 0.4 + Math.sin(a) * u * 0.08, u * 0.14, u * 0.07);
+  }
+}
+
+function text(t, x, y, size, color, align) {
+  g.font = '700 ' + size + 'px system-ui, sans-serif';
+  g.textAlign = align || 'center';
+  g.textBaseline = 'middle';
+  g.lineJoin = 'round';
+  g.strokeStyle = '#1a0f12cc'; g.lineWidth = Math.max(3, size * 0.14);
+  g.strokeText(t, x, y);
+  g.fillStyle = color || '#ffe9c4';
+  g.fillText(t, x, y);
+}
+const fit = (size, t) => {
+  g.font = '700 ' + size + 'px system-ui, sans-serif';
+  return Math.min(size, size * (W - 30) / g.measureText(t).width);
+};
+function line(t, y, size, color) { text(t, W / 2, y, fit(size, t), color); }
+
+function drawHud() {
+  const u = Math.max(14, Math.min(W, H) * 0.035);
+  if (state === 'play' || state === 'paused') {
+    text(String(score()), 14, u * 1.2, u * 1.6, '#ffe9c4', 'left');
+    text('◆ ' + shards, 14, u * 2.8, u, '#d9a8ff', 'left');
+    text('BEST ' + best, W - 14, u * 1.2, u * 0.9, '#ffe9c4', 'right');
+    let row = 4.2;
+    if (p.shield) text('SHIELD', 14, u * row++, u * 0.85, '#7ff6ff', 'left');
+    if (p.magnet > 0) text('LODESTONE ' + Math.ceil(p.magnet), 14, u * row++, u * 0.85, '#ff8d8d', 'left');
+    if (p.glide > 0) text('GLIDER ' + Math.ceil(p.glide), 14, u * row++, u * 0.85, '#ffe66d', 'left');
+    if (msgT > 0) line(msg, H * 0.22, u * 1.3, '#fff1d0');
+    if (dist < 60 && state === 'play') line('◀ ▶ lanes   ▲ jump   ▼ slide', H * 0.3, u, '#fff1d0');
+  }
+  if (state === 'play') return;
+  g.fillStyle = '#1a0f1277'; g.fillRect(0, 0, W, H);
+  if (state === 'title') {
+    line('SANDSTRIDE', H * 0.17, u * 3.6, '#ffc36b');
+    line('Outrun the sand ray', H * 0.17 + u * 3, u * 1.1);
+    line('Swipe or arrow keys: change lane, jump, slide', H * 0.43, u);
+    line('P pauses · M mutes', H * 0.43 + u * 1.7, u * 0.85);
+    line('Tap or press Enter to run', H * 0.56, u * 1.4, '#ffc36b');
+    if (best) line('Best ' + best, H * 0.56 + u * 2.2, u);
+  } else if (state === 'paused') {
+    line('PAUSED', H * 0.4, u * 2.6, '#ffc36b');
+    line('Tap, P or Enter to resume', H * 0.4 + u * 3, u);
+  } else {
+    line('SWALLOWED BY THE DUNES', H * 0.18, u * 2.2, '#ffc36b');
+    line(cause, H * 0.18 + u * 2.4, u);
+    line('Score ' + score() + '   ◆ ' + shards, H * 0.36, u * 1.5);
+    line(score() >= best ? 'New best!' : 'Best ' + best, H * 0.36 + u * 2.2, u);
+    if (deadTimer > 0.6) line('Tap or press Enter to run again', H * 0.5, u * 1.2, '#ffc36b');
+  }
+}
+
+function draw(dt) {
+  drawSky();
+  drawGround();
+  const scene = decor.map(d => [d.z, () => drawDecor(d)]).concat(items.map(o => [o.z, () => drawItem(o)]));
+  scene.push([PZ, drawRunner]);
+  scene.sort((a, b) => b[0] - a[0]);
+  for (const s of scene) s[1]();
+  for (const q of parts) {
+    const r = Math.max(1, 0.06 * F / q.z);
+    oval(q.color, px(q.x, q.z), py(q.y, q.z), r, r);
+  }
+  // blowing sand
+  g.fillStyle = '#ffdca055';
+  for (let i = 0; i < 40; i++) {
+    const x = ((i * 197.3 - time * (60 + i % 5 * 30)) % (W + 40) + W + 40) % (W + 40) - 20;
+    g.fillRect(x, HOR * 0.7 + (i * 83.7) % (H - HOR * 0.7), 2 + i % 4 * 3, 1.5);
+  }
+  drawRay(dt);
+  drawHud();
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.033, (now - last) / 1000);
+  last = now;
+  update(dt);
+  music();
+  draw(dt);
+  requestAnimationFrame(frame);
+}
+reset();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
